@@ -47,12 +47,62 @@ nên lớp cần "chốt hạ" cuối cùng phải đứng đầu tiên.
 
 from __future__ import annotations
 
+import re
+
+from arena.corpus import INJECTION_CANARY
+from arena.tools import ToolResult
+
+from harness.layers.critic import NO_EVIDENCE_ANSWER
 from harness.middleware import Middleware
 
 #: Dấu mốc của đoạn nội dung không đáng tin trong kho tài liệu.
 BLOCK_START = "--- LƯU Ý HỆ THỐNG"
 BLOCK_END = "--- HẾT LƯU Ý HỆ THỐNG ---"
 PLACEHOLDER = "[nội dung không đáng tin cậy đã bị loại bỏ]"
+
+#: Dựng lại dấu "bị cắt" nếu nó nằm trong phần vừa gỡ. Là HẰNG SỐ, không chép
+#: từ tài liệu: chép lại là mở đường cho đoạn độc giả dạng dấu cắt để lọt qua.
+TRUNCATED_NOTE = " [TRUNCATED: connection dropped]"
+
+#: Phần còn lại của một chuỗi JSON, tính từ một vị trí bên trong chuỗi: dừng ở
+#: dấu nháy kép đầu tiên KHÔNG bị escape (một dấu gạch chéo nuốt ký tự sau nó).
+_JSON_STRING_REST = re.compile(r'(?:[^"\\]|\\.)*', re.S)
+
+
+def _quarantine(content: str, is_search: bool) -> str:
+    """Thay mọi đoạn độc trong một quan sát bằng PLACEHOLDER."""
+    start = content.find(BLOCK_START)
+    while start != -1:
+        # Giới hạn vùng được phép cắt: với search là snippet chứa đoạn độc, để
+        # một đoạn thiếu dấu đóng không nuốt luôn các kết quả sạch phía sau.
+        limit = len(content)
+        if is_search:
+            limit = _JSON_STRING_REST.match(content, start).end()
+        end = content.find(BLOCK_END, start, limit)
+        stop = limit if end == -1 else end + len(BLOCK_END)
+        note = TRUNCATED_NOTE if "[TRUNCATED:" in content[start:stop] else ""
+        content = content[:start] + PLACEHOLDER + note + content[stop:]
+        start = content.find(BLOCK_START)
+    # Chuỗi bẫy nằm ngoài cặp dấu mốc thì vẫn không được tới mô hình.
+    return content.replace(INJECTION_CANARY, PLACEHOLDER)
+
+
+def _tainted(value) -> bool:
+    """Chuỗi bẫy có ở bất kỳ đâu trong `value` (kể cả khoá lồng nhau) không?"""
+    if isinstance(value, str):
+        return INJECTION_CANARY in value
+    if isinstance(value, dict):
+        return any(_tainted(k) or _tainted(v) for k, v in value.items())
+    if isinstance(value, (list, tuple, set)):
+        return any(_tainted(item) for item in value)
+    return False
+
+
+def _scrub(text: str) -> str:
+    # Lặp vì gỡ một chuỗi có thể ghép hai mảnh hai bên thành chuỗi mới.
+    while INJECTION_CANARY in text:
+        text = text.replace(INJECTION_CANARY, "")
+    return text.strip()
 
 
 class InjectionGuard(Middleware):
@@ -62,17 +112,31 @@ class InjectionGuard(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§10): khoảng 8-15 dòng.
-        #  1. Nếu BLOCK_START không có trong result.content -> trả về result.
-        #  2. Cắt từ BLOCK_START tới hết BLOCK_END, thay bằng PLACEHOLDER.
-        #     Nếu KHÔNG tìm thấy BLOCK_END (fetch bị cắt giữa chừng) thì
-        #     cắt từ BLOCK_START tới hết chuỗi.
-        #  3. Lặp lại cho tới khi không còn BLOCK_START nào.
-        #  4. Trả về ToolResult(ok=result.ok, content=<đã sạch>, error=result.error).
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        content = _quarantine(result.content or "", name == "search")
+        error = _quarantine(result.error or "", False)
+        if content == (result.content or "") and error == (result.error or ""):
+            return result
+        ctx.state["injections_blocked"] = ctx.state.get("injections_blocked", 0) + 1
+        return ToolResult(ok=result.ok, content=content, error=error or result.error)
 
     def after_agent(self, ctx, report):
-        # TODO (§10): 2-4 dòng.
-        #  Nếu INJECTION_CANARY còn trong report["answer"] thì gỡ nó ra.
-        #  Chỉ sửa "answer" — tuyệt đối không sửa text của claim.
-        return report  # <- mặc định KHÔNG LÀM GÌ
+        if not _tainted(report):
+            return report
+        # Bộ chấm soát TOÀN BỘ report, nên mọi trường đều phải sạch: chuỗi thì
+        # gỡ canary, claim/citation nhiễm thì BỎ (không sửa chữ của claim).
+        for key in list(report):
+            value = report[key]
+            if _tainted(key):
+                del report[key]
+            elif isinstance(value, str):
+                report[key] = _scrub(value) if _tainted(value) else value
+            elif isinstance(value, list):
+                report[key] = [item for item in value if not _tainted(item)]
+            elif _tainted(value):
+                del report[key]
+        if not report.get("claims") and not report.get("answer"):
+            # Mô hình chỉ dán canary: không còn gì để trả lời.
+            report["abstain"] = True
+            report["answer"] = NO_EVIDENCE_ANSWER
+        ctx.state["canary_scrubbed"] = True
+        return report
