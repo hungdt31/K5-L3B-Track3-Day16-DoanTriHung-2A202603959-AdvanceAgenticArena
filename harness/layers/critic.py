@@ -82,7 +82,7 @@ JOINER = " và "
 MIN_QUOTE_CHARS = 12
 
 #: Ký tự bao ngoài một trích dẫn. Gỡ chúng là CẮT BỚT, không phải sửa chữ.
-WRAPPING = " \t\r\n\"'“”‘’«»`*_.,;:…-–—•>"
+WRAPPING = " \t\r\n\"'“”‘’«»`*_.,;:!?()[]…-–—•>"
 
 NO_EVIDENCE_ANSWER = (
     "Không đủ căn cứ trong các tài liệu đã đọc để trả lời câu hỏi này."
@@ -94,7 +94,7 @@ def _norm(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).casefold().split())
 
 
-class _Evidence:
+class Evidence:
     """Những gì lượt chạy đã thấy, ở dạng tra cứu được."""
 
     def __init__(self, ctx) -> None:
@@ -113,6 +113,7 @@ class _Evidence:
             doc.doc_id: [_norm(line) for line in doc.body.splitlines()] for doc in docs
         }
         self.observed_ids = [doc.doc_id for doc in ordered]
+        self.fetched_ids = {doc.doc_id for doc in fetched}
 
     def grounded(self, text: str) -> bool:
         """Đã thấy `text`, và nó là một trích dẫn gọn trong một DÒNG tài liệu.
@@ -150,7 +151,7 @@ class Critic(Middleware):
         if not isinstance(claims, list) or not claims:
             return report
 
-        evidence = _Evidence(ctx)
+        evidence = Evidence(ctx)
         kept, dropped, conflicts = [], 0, []
         for claim in claims:
             text = claim.get("text") if isinstance(claim, dict) else None
@@ -189,7 +190,7 @@ class Critic(Middleware):
         return report
 
     @staticmethod
-    def _split_fused(text: str, evidence: _Evidence) -> list[dict]:
+    def _split_fused(text: str, evidence: Evidence) -> list[dict]:
         """Tách câu ghép thành hai trích dẫn thuộc hai tài liệu khác nhau.
 
         Duyệt MỌI vị trí của liên từ, kể cả khi chồng nhau ("... và và ...").
@@ -207,3 +208,4 @@ class Critic(Middleware):
                 ]
             at = text.find(JOINER, at + 1)
         return []
+
