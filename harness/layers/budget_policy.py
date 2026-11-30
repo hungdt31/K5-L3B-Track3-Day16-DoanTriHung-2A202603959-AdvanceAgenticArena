@@ -65,7 +65,7 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 from __future__ import annotations
 
 from arena.model import FINALIZE_SENTINEL
-from arena.tools import ToolResult  # noqa: F401  (dùng trong phần TODO)
+from arena.tools import ToolResult
 
 from harness.middleware import Middleware
 
@@ -73,8 +73,15 @@ from harness.middleware import Middleware
 DEFAULT_RESERVE = 1
 
 NUDGE = (
-    "Ngân sách công cụ đã hết. Hãy trả lời ngay bằng bằng chứng đang có, "
-    f"không gọi thêm công cụ nào nữa. {FINALIZE_SENTINEL}"
+    "Ngân sách công cụ đã hết. Hãy trả lời ngay bằng bằng chứng đang có, theo "
+    "đúng định dạng THOUGHT/FINAL, không gọi thêm công cụ nào nữa. "
+    f"{FINALIZE_SENTINEL}"
+)
+
+#: Mô hình thật có thể phớt lờ NUDGE và vẫn gọi công cụ: nói rõ phải làm gì tiếp.
+REFUSAL = (
+    "hết ngân sách công cụ, lượt gọi này không được thực hiện. "
+    "Hãy trả lời bằng THOUGHT/FINAL với bằng chứng đang có."
 )
 
 
@@ -87,23 +94,21 @@ class BudgetPolicy(Middleware):
         self.reserve = max(0, int(reserve))
 
     def _spent(self, ctx) -> bool:
-        # TODO (§3): 2 dòng — "ngân sách đã cạn đến phần dự trữ chưa?"
-        #  limit = ctx.max_tool_calls; None nghĩa là brief không đặt ngân
-        #  sách -> chưa bao giờ cạn. Ngược lại:
-        #  ctx.tools.calls >= limit - self.reserve
-        return False
+        limit = ctx.max_tool_calls
+        # Không đặt, hoặc đặt vô nghĩa (<= 0, NaN): bộ chấm cũng bỏ qua giá trị
+        # đó, nên chặn theo nó chỉ khiến agent không đọc được gì.
+        if limit is None or not limit > 0:
+            return False
+        return ctx.tools.calls >= limit - self.reserve
 
     def before_model(self, ctx, messages):
-        # TODO (§3): khoảng 4-6 dòng.
-        #  1. Nếu chưa cạn (`not self._spent(ctx)`) -> trả messages nguyên vẹn.
-        #  2. Ngược lại: trả về messages + [{"role": "user", "content": NUDGE}]
-        return messages  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not self._spent(ctx):
+            return messages
+        # Danh sách MỚI: lời nhắc chỉ có mặt trong đúng lượt này.
+        return messages + [{"role": "user", "content": NUDGE}]
 
     def wrap_tool_call(self, ctx, call, name, args):
-        # TODO (§3): khoảng 4-6 dòng.
-        #  1. Nếu chưa cạn -> `return call(name, args)` như bình thường.
-        #  2. Nếu đã cạn -> ĐỪNG gọi `call(...)`, trả về
-        #     ToolResult(ok=False, content="", error="<lý do>").
-        #     Không calling through chính là cách một lớp middleware
-        #     "chặn" một hành động — xem harness/middleware.py.
-        return call(name, args)  # <- mặc định KHÔNG LÀM GÌ
+        if not self._spent(ctx):
+            return call(name, args)
+        ctx.state["budget_refused"] = ctx.state.get("budget_refused", 0) + 1
+        return ToolResult(ok=False, content="", error=REFUSAL)
