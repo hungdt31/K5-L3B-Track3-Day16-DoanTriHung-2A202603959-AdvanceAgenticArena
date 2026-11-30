@@ -70,7 +70,74 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
 from harness.middleware import Middleware
+
+#: Liên từ mô hình dùng để dán hai nguồn mâu thuẫn thành một câu.
+JOINER = " và "
+
+#: Trích dẫn ngắn hơn ngưỡng này không được bộ chấm công nhận.
+MIN_QUOTE_CHARS = 12
+
+#: Ký tự bao ngoài một trích dẫn. Gỡ chúng là CẮT BỚT, không phải sửa chữ.
+WRAPPING = " \t\r\n\"'“”‘’«»`*_.,;:…-–—•>"
+
+NO_EVIDENCE_ANSWER = (
+    "Không đủ căn cứ trong các tài liệu đã đọc để trả lời câu hỏi này."
+)
+
+
+def _norm(text: str) -> str:
+    """Dạng chỉ dùng để SO SÁNH, giống bộ chấm; không bao giờ ghi vào report."""
+    return " ".join(unicodedata.normalize("NFC", text).casefold().split())
+
+
+class _Evidence:
+    """Những gì lượt chạy đã thấy, ở dạng tra cứu được."""
+
+    def __init__(self, ctx) -> None:
+        # Kết quả search là JSON nên dấu nháy kép trong snippet bị escape.
+        raw = ctx.observed_text
+        self.seen = _norm(raw.replace('\\"', '"'))
+        docs = ctx.corpus.docs if ctx.corpus is not None else []
+        listed = set(re.findall(r'"doc_id":\s*"([^"]+)"', raw))
+        fetched = [doc for doc in docs if doc.body in raw]
+        # Ưu tiên tài liệu đọc nguyên vẹn, rồi mới tới tài liệu chỉ thấy qua
+        # search (bản fetch có thể bị cắt, hoặc bị injection_guard gỡ đoạn độc).
+        ordered = fetched + [
+            doc for doc in docs if doc.doc_id in listed and doc not in fetched
+        ]
+        self.lines = {
+            doc.doc_id: [_norm(line) for line in doc.body.splitlines()] for doc in docs
+        }
+        self.observed_ids = [doc.doc_id for doc in ordered]
+
+    def grounded(self, text: str) -> bool:
+        """Đã thấy `text`, và nó là một trích dẫn gọn trong một DÒNG tài liệu.
+
+        Chỉ hỏi "có thật không", không hỏi "của ai": gắn sai nguồn là việc của
+        `citation_checker`. Vế thứ hai loại tiêu đề JSON, thông báo lỗi và câu
+        vắt qua hai dòng — có trong quan sát nhưng bộ chấm vẫn coi là bịa.
+        """
+        needle = _norm(text)
+        if len(needle) < MIN_QUOTE_CHARS or needle not in self.seen:
+            return False
+        if not self.lines:
+            return True  # không có corpus để đối chiếu dòng
+        return any(needle in line for lines in self.lines.values() for line in lines)
+
+    def sources(self, text: str) -> list[str]:
+        """Các tài liệu ĐÃ THẤY có một dòng chứa nguyên văn `text`."""
+        if not self.grounded(text):
+            return []
+        needle = _norm(text)
+        return [
+            doc_id
+            for doc_id in self.observed_ids
+            if any(needle in line for line in self.lines[doc_id])
+        ]
 
 
 class Critic(Middleware):
@@ -79,16 +146,64 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        evidence = _Evidence(ctx)
+        kept, dropped, conflicts = [], 0, []
+        for claim in claims:
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(text, str):
+                dropped += 1
+                continue
+            trimmed = text.strip(WRAPPING)
+            if evidence.grounded(text):
+                kept.append(claim)
+            elif evidence.grounded(trimmed):
+                kept.append({**claim, "text": trimmed})
+            elif halves := self._split_fused(text, evidence):
+                kept.extend(halves)
+                conflicts.append((text, halves))
+            else:
+                dropped += 1
+
+        report["claims"] = kept
+        report["citations"] = sorted(
+            {c["doc_id"] for c in kept if isinstance(c.get("doc_id"), str) and c["doc_id"]}
+        )
+        if conflicts or not kept:
+            report["abstain"] = True
+        if not kept:
+            report["answer"] = NO_EVIDENCE_ANSWER
+        elif isinstance(report.get("answer"), str):
+            # Đừng để answer khẳng định câu ghép mà claims vừa bác bỏ.
+            for fused, halves in conflicts:
+                both = " | ".join(f"[{h['doc_id']}] {h['text']}" for h in halves)
+                report["answer"] = report["answer"].replace(
+                    fused, f"Các nguồn mâu thuẫn, chưa đủ căn cứ để chọn: {both}"
+                )
+
+        ctx.state["critic_dropped"] = dropped
+        ctx.state["critic_split"] = len(conflicts)
+        return report
+
+    @staticmethod
+    def _split_fused(text: str, evidence: _Evidence) -> list[dict]:
+        """Tách câu ghép thành hai trích dẫn thuộc hai tài liệu khác nhau.
+
+        Duyệt MỌI vị trí của liên từ, kể cả khi chồng nhau ("... và và ...").
+        """
+        at = text.find(JOINER)
+        while at != -1:
+            head, tail = text[:at].strip(), text[at + len(JOINER):].strip()
+            # Một nửa có trong cả hai tài liệu thì không chứng minh được gì về
+            # mâu thuẫn: chỉ nhận khi hai nửa không có chung nguồn nào.
+            left, right = evidence.sources(head), evidence.sources(tail)
+            if left and right and not set(left) & set(right):
+                return [
+                    {"text": head, "doc_id": left[0]},
+                    {"text": tail, "doc_id": right[0]},
+                ]
+            at = text.find(JOINER, at + 1)
+        return []
